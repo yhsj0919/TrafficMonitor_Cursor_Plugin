@@ -60,6 +60,7 @@ add_library(CursorUsageCore STATIC
     src/CursorUsageConfig.cpp
     src/CursorSqlite.cpp
     src/CursorSafeStorage.cpp
+    src/CursorDpop.cpp
 )
 
 target_include_directories(CursorUsageCore PUBLIC
@@ -78,7 +79,7 @@ if(MSVC)
     target_compile_options(CursorUsageCore PRIVATE /utf-8)
 endif()
 
-target_link_libraries(CursorUsageCore PUBLIC winhttp sqlite3 crypt32 bcrypt)
+target_link_libraries(CursorUsageCore PUBLIC winhttp sqlite3 crypt32 bcrypt ncrypt)
 
 add_library(CursorUsage SHARED
     src/CursorUsagePlugin.cpp

@@ -321,3 +321,41 @@ std::optional<std::string> ResolveCursorAccessToken(const std::string& token,
     }
     return DecryptSafeStorageBlob(token, authPathHint, errorMessage);
 }
+
+std::optional<std::string> DecryptCursorSafeStorageRaw(const unsigned char* data,
+                                                       size_t size,
+                                                       const std::wstring& authPathHint,
+                                                       std::wstring* errorMessage) {
+    if (data == nullptr || size == 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"empty Cursor safe-storage blob";
+        }
+        return std::nullopt;
+    }
+
+    // Reuse the prefixed decoder by wrapping the raw Electron blob as base64.
+    DWORD encodedSize = 0;
+    if (!CryptBinaryToStringA(data, static_cast<DWORD>(size), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              nullptr, &encodedSize) || encodedSize == 0) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"cannot encode Cursor safe-storage blob";
+        }
+        return std::nullopt;
+    }
+    std::string encoded(encodedSize, '\0');
+    if (!CryptBinaryToStringA(data, static_cast<DWORD>(size), CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              encoded.data(), &encodedSize)) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"cannot encode Cursor safe-storage blob";
+        }
+        return std::nullopt;
+    }
+    if (!encoded.empty() && encoded.back() == '\0') {
+        encoded.pop_back();
+    }
+    return DecryptSafeStorageBlob(std::string(kSafeStoragePrefix) + encoded, authPathHint, errorMessage);
+}
+
+std::optional<std::vector<unsigned char>> UnprotectCursorDpapi(const unsigned char* data, size_t size) {
+    return DpapiUnprotect(data, size);
+}

@@ -1,13 +1,16 @@
 #include <winsock2.h>
 #include "CursorUsageConfig.h"
 #include "CursorUsageFetcher.h"
+#include "CursorDpop.h"
 #include "CursorSafeStorage.h"
 #include "CursorSqlite.h"
 #include "sqlite3.h"
 #include <Windows.h>
+#include <wincrypt.h>
 #include <cstdlib>
 #include <iostream>
 #include <thread>
+#include <vector>
 
 namespace {
 void Check(bool ok, const char* message) {
@@ -88,6 +91,83 @@ void CheckSqliteAuthRead(const std::wstring& dbPath) {
     auto email = ReadCursorSqliteItem(dbPath, "cursorAuth/cachedEmail", &error);
     Check(email.has_value() && *email == "user@example.com", "read email from sqlite");
     DeleteFileW(dbPath.c_str());
+}
+
+void CheckSqliteWalRead(const std::wstring& dbPath) {
+    sqlite3* db = nullptr;
+    Check(sqlite3_open16(dbPath.c_str(), &db) == SQLITE_OK, "create wal sqlite db");
+    Check(sqlite3_exec(db,
+                       "PRAGMA journal_mode=WAL;"
+                       "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);"
+                       "INSERT INTO ItemTable VALUES ('cursorAuth/accessToken', 'stale-access-token');",
+                       nullptr, nullptr, nullptr) == SQLITE_OK,
+          "seed wal ItemTable");
+    Check(sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr) == SQLITE_OK,
+          "checkpoint stale token into main db");
+    Check(sqlite3_exec(db, "UPDATE ItemTable SET value='fresh-access-token' WHERE key='cursorAuth/accessToken';",
+                       nullptr, nullptr, nullptr) == SQLITE_OK,
+          "write fresh token into wal");
+
+    std::wstring error;
+    auto access = ReadCursorSqliteItem(dbPath, "cursorAuth/accessToken", &error);
+    Check(access.has_value() && *access == "fresh-access-token", "sqlite reader sees uncheckpointed WAL token");
+    sqlite3_close(db);
+    DeleteFileW(dbPath.c_str());
+    DeleteFileW((dbPath + L"-wal").c_str());
+    DeleteFileW((dbPath + L"-shm").c_str());
+}
+
+void WriteUtf8File(const std::wstring& path, const std::string& text);
+
+void CheckDpapiAuthFallback(const std::wstring& basePath) {
+    const std::string credentials = R"({"accessToken":"dpapi-access-token","refreshToken":"dpapi-refresh"})";
+    DATA_BLOB input{};
+    input.cbData = static_cast<DWORD>(credentials.size());
+    input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(credentials.data()));
+    DATA_BLOB output{};
+    Check(CryptProtectData(&input, L"cursor-usage-test", nullptr, nullptr, nullptr, 0, &output) == TRUE,
+          "protect synthetic CLI credentials");
+
+    DWORD encodedSize = 0;
+    Check(CryptBinaryToStringA(output.pbData, output.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, nullptr, &encodedSize),
+          "measure dpapi base64");
+    std::string encoded(encodedSize, '\0');
+    Check(CryptBinaryToStringA(output.pbData, output.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, encoded.data(), &encodedSize),
+          "encode dpapi base64");
+    LocalFree(output.pbData);
+    if (!encoded.empty() && encoded.back() == '\0') {
+        encoded.pop_back();
+    }
+
+    const std::wstring authDir = basePath + L".secret-store";
+    Check(CreateDirectoryW(authDir.c_str(), nullptr) == TRUE, "create secret-store auth dir");
+    const std::wstring authJsonPath = authDir + L"\\auth.json";
+    const std::wstring siblingDpapi = authDir + L"\\auth.dpapi";
+    WriteUtf8File(authJsonPath, R"({"storedIn":"os-secret-store"})");
+    WriteUtf8File(siblingDpapi, std::string("{\"version\":1,\"dpapi\":\"") + encoded + "\"}");
+
+    CursorUsageConfig config;
+    config.authPath = authJsonPath;
+    config.proxyMode = ProxyMode::Manual;
+    config.proxyServer = L"127.0.0.1:1";
+    auto snapshot = CursorUsageFetcher{}.Fetch(config);
+    Check(!snapshot.success, "synthetic dpapi token cannot reach API");
+    Check(snapshot.errorMessage.find(L"missing accessToken") == std::wstring::npos, "os-secret-store marker reads auth.dpapi");
+    Check(snapshot.errorMessage.find(L"cannot decrypt Cursor auth.dpapi") == std::wstring::npos, "auth.dpapi decrypts");
+
+    DeleteFileW(authJsonPath.c_str());
+    DeleteFileW(siblingDpapi.c_str());
+    RemoveDirectoryW(authDir.c_str());
+}
+
+void CheckDpopSoftwareKey() {
+    const std::string material =
+        R"({"kind":"webcrypto-p256","v":1,"publicJwk":{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"},"privateKeyD":"jpsQnnGQmL-YBIffH1136cspYG6-0iY7X1fCE9-E9LI"})";
+    std::wstring error;
+    auto key = ParseCursorDpopKey(material, L"", &error);
+    Check(key.has_value() && !key->hardware, "parse software DPoP key");
+    auto proof = SignCursorDpopProof(*key, "POST", "https://api2.cursor.sh/oauth/token", &error);
+    Check(proof.has_value() && proof->find('.') != std::string::npos, "sign software DPoP proof");
 }
 
 void WriteUtf8File(const std::wstring& path, const std::string& text) {
@@ -218,6 +298,9 @@ void RunCursorConfigTests() {
           "fetcher reads custom auth path and reports missing file");
     CheckManualProxy(path + L".auth.json");
     CheckSqliteAuthRead(path + L".state.vscdb");
+    CheckSqliteWalRead(path + L".wal.state.vscdb");
     CheckEncryptedTokenFallback(path);
+    CheckDpapiAuthFallback(path);
+    CheckDpopSoftwareKey();
     DeleteFileW(file);
 }

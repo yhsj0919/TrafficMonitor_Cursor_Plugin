@@ -1,13 +1,18 @@
 #include "CursorUsageFetcher.h"
 
+#include "CursorDpop.h"
 #include "CursorSafeStorage.h"
 #include "CursorSqlite.h"
 #include "JsonLite.h"
 
 #include <Windows.h>
+#include <wincrypt.h>
 #include <winhttp.h>
 
+#include <ctime>
 #include <cwctype>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -23,6 +28,96 @@ bool EndsWithIgnoreCase(const std::wstring& value, const std::wstring& suffix) {
         }
     }
     return true;
+}
+
+std::wstring ReplaceFileName(const std::wstring& path, const wchar_t* fileName) {
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        return fileName;
+    }
+    return path.substr(0, slash + 1) + fileName;
+}
+
+std::optional<std::vector<unsigned char>> Base64Decode(std::string_view text) {
+    if (text.empty()) {
+        return std::vector<unsigned char>{};
+    }
+    DWORD size = 0;
+    if (!CryptStringToBinaryA(text.data(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64, nullptr, &size,
+                              nullptr, nullptr)) {
+        return std::nullopt;
+    }
+    std::vector<unsigned char> output(size);
+    if (!CryptStringToBinaryA(text.data(), static_cast<DWORD>(text.size()), CRYPT_STRING_BASE64, output.data(), &size,
+                              nullptr, nullptr)) {
+        return std::nullopt;
+    }
+    output.resize(size);
+    return output;
+}
+
+std::optional<std::string> DecodeJwtPayload(const std::string& jwt) {
+    const size_t first = jwt.find('.');
+    const size_t second = first == std::string::npos ? std::string::npos : jwt.find('.', first + 1);
+    if (first == std::string::npos || second == std::string::npos || second <= first + 1) {
+        return std::nullopt;
+    }
+    std::string payload = jwt.substr(first + 1, second - first - 1);
+    for (char& ch : payload) {
+        if (ch == '-') {
+            ch = '+';
+        } else if (ch == '_') {
+            ch = '/';
+        }
+    }
+    while (payload.size() % 4 != 0) {
+        payload.push_back('=');
+    }
+    auto decoded = Base64Decode(payload);
+    if (!decoded.has_value()) {
+        return std::nullopt;
+    }
+    return std::string(decoded->begin(), decoded->end());
+}
+
+bool AccessTokenExpired(const std::string& token, int skewSeconds = 60) {
+    auto payload = DecodeJwtPayload(token);
+    if (!payload.has_value()) {
+        return false;
+    }
+    jsonlite::Parser parser(*payload);
+    auto root = parser.Parse();
+    if (!root.has_value()) {
+        return false;
+    }
+    const jsonlite::Value* exp = root->Find("exp");
+    auto expNumber = exp != nullptr ? exp->AsNumber() : std::nullopt;
+    if (!expNumber.has_value()) {
+        return false;
+    }
+    const long long now = static_cast<long long>(std::time(nullptr));
+    return static_cast<long long>(*expNumber) <= now + skewSeconds;
+}
+
+std::string JsonEscape(const std::string& value) {
+    std::string output;
+    output.reserve(value.size());
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '\\': output += "\\\\"; break;
+            case '"': output += "\\\""; break;
+            case '\n': output += "\\n"; break;
+            case '\r': output += "\\r"; break;
+            case '\t': output += "\\t"; break;
+            default: output.push_back(static_cast<char>(ch)); break;
+        }
+    }
+    return output;
+}
+
+bool StartsWith(const std::string& value, const char* prefix) {
+    const size_t length = std::char_traits<char>::length(prefix);
+    return value.size() >= length && value.compare(0, length, prefix) == 0;
 }
 
 std::optional<std::string> HttpExchange(const std::wstring& userAgent,
@@ -113,23 +208,15 @@ std::optional<std::string> HttpExchange(const std::wstring& userAgent,
         if (statusCodeOut != nullptr) {
             *statusCodeOut = statusCode;
         }
-        if (statusCode != 200) {
-            if (errorMessage != nullptr) {
-                *errorMessage = host + path + L" returned HTTP " + std::to_wstring(statusCode);
-                if (statusCode == 401) {
-                    *errorMessage += L"; Cursor access token may be expired";
-                }
-            }
-            break;
-        }
-
         std::string response;
+        bool readOk = true;
         for (;;) {
             DWORD available = 0;
             if (!WinHttpQueryDataAvailable(request, &available)) {
                 if (errorMessage != nullptr) {
                     *errorMessage = L"WinHttpQueryDataAvailable failed";
                 }
+                readOk = false;
                 break;
             }
             if (available == 0) {
@@ -143,11 +230,24 @@ std::optional<std::string> HttpExchange(const std::wstring& userAgent,
                 if (errorMessage != nullptr) {
                     *errorMessage = L"WinHttpReadData failed";
                 }
+                readOk = false;
                 break;
             }
 
             chunk.resize(downloaded);
             response.append(chunk);
+        }
+        if (!readOk) {
+            break;
+        }
+        if (statusCode != 200) {
+            if (errorMessage != nullptr) {
+                *errorMessage = host + path + L" returned HTTP " + std::to_wstring(statusCode);
+                if (statusCode == 401) {
+                    *errorMessage += L"; Cursor access token may be expired";
+                }
+            }
+            break;
         }
     } while (false);
 
@@ -174,37 +274,105 @@ UsageSnapshot CursorUsageFetcher::Fetch(const CursorUsageConfig& input) const {
         return snapshot;
     }
 
-    std::optional<AuthTokens> tokens = ReadAuthTokens(config, &errorMessage);
-    if (!tokens.has_value()) {
-        snapshot.errorMessage = errorMessage;
+    const auto candidates = ResolveCursorAuthCandidates(config);
+    if (candidates.empty()) {
+        snapshot.errorMessage = L"no Cursor auth path candidates";
         return snapshot;
     }
 
-    std::optional<std::string> usageJson = HttpPostUsageJson(tokens->accessToken, config, &errorMessage);
-    if (!usageJson.has_value() && errorMessage.find(L"HTTP 401") != std::wstring::npos && !tokens->refreshToken.empty()) {
+    UsageSnapshot lastFailure;
+    bool sawTokens = false;
+    std::wstring lastError;
+    std::wstring cachedEmail;
+    std::wstring cachedPlan;
+
+    for (const auto& authPath : candidates) {
+        std::wstring attemptError;
+        auto tokens = ReadAuthTokensFromPath(authPath, &attemptError);
+        if (!tokens.has_value()) {
+            if (EndsWithIgnoreCase(authPath, L".vscdb")) {
+                if (auto email = ReadCursorSqliteItem(authPath, "cursorAuth/cachedEmail", nullptr); email.has_value()) {
+                    cachedEmail = Utf8ToWide(*email);
+                }
+                if (auto plan = ReadCursorSqliteItem(authPath, "cursorAuth/stripeMembershipType", nullptr);
+                    plan.has_value()) {
+                    cachedPlan = Utf8ToWide(*plan);
+                }
+            }
+            lastError = attemptError;
+            continue;
+        }
+
+        if (tokens->email.empty()) {
+            tokens->email = cachedEmail;
+        } else {
+            cachedEmail = tokens->email;
+        }
+        if (tokens->planType.empty()) {
+            tokens->planType = cachedPlan;
+        } else {
+            cachedPlan = tokens->planType;
+        }
+
+        sawTokens = true;
+        snapshot = FetchUsageWithTokens(*tokens, config);
+        if (snapshot.success) {
+            return snapshot;
+        }
+        lastFailure = snapshot;
+        lastError = snapshot.errorMessage;
+        if (!config.authPath.empty()) {
+            return snapshot;
+        }
+    }
+
+    if (sawTokens) {
+        return lastFailure;
+    }
+    snapshot.email = cachedEmail;
+    snapshot.planType = cachedPlan;
+    snapshot.errorMessage = lastError.empty() ? L"cannot find Cursor auth in default locations" : lastError;
+    return snapshot;
+}
+
+UsageSnapshot CursorUsageFetcher::FetchUsageWithTokens(AuthTokens tokens, const CursorUsageConfig& config) const {
+    UsageSnapshot snapshot;
+    std::wstring errorMessage;
+
+    if (AccessTokenExpired(tokens.accessToken) && !tokens.refreshToken.empty()) {
         std::wstring refreshError;
-        std::optional<std::string> refreshed = TryRefreshAccessToken(tokens->refreshToken, config, &refreshError);
+        if (auto refreshed = TryRefreshAccessToken(tokens, config, &refreshError); refreshed.has_value()) {
+            tokens.accessToken = *refreshed;
+        } else if (!refreshError.empty()) {
+            errorMessage = refreshError;
+        }
+    }
+
+    std::optional<std::string> usageJson = HttpPostUsageJson(tokens.accessToken, config, &errorMessage);
+    if (!usageJson.has_value() && errorMessage.find(L"HTTP 401") != std::wstring::npos && !tokens.refreshToken.empty()) {
+        std::wstring refreshError;
+        std::optional<std::string> refreshed = TryRefreshAccessToken(tokens, config, &refreshError);
         if (refreshed.has_value()) {
-            tokens->accessToken = *refreshed;
-            usageJson = HttpPostUsageJson(tokens->accessToken, config, &errorMessage);
-        } else if (errorMessage.empty()) {
+            tokens.accessToken = *refreshed;
+            usageJson = HttpPostUsageJson(tokens.accessToken, config, &errorMessage);
+        } else if (!refreshError.empty()) {
             errorMessage = refreshError;
         }
     }
 
     if (!usageJson.has_value()) {
-        snapshot.email = tokens->email;
-        snapshot.planType = tokens->planType;
+        snapshot.email = tokens.email;
+        snapshot.planType = tokens.planType;
         snapshot.errorMessage = errorMessage;
         return snapshot;
     }
 
     snapshot = ParseUsageJson(*usageJson, &errorMessage);
     if (snapshot.email.empty()) {
-        snapshot.email = tokens->email;
+        snapshot.email = tokens.email;
     }
     if (snapshot.planType.empty()) {
-        snapshot.planType = tokens->planType;
+        snapshot.planType = tokens.planType;
     }
     if (!snapshot.success) {
         snapshot.errorMessage = errorMessage;
@@ -330,12 +498,35 @@ std::optional<CursorUsageFetcher::AuthTokens> CursorUsageFetcher::ReadAuthTokens
         if (auto plan = ReadCursorSqliteItem(authPath, "cursorAuth/stripeMembershipType", nullptr); plan.has_value()) {
             tokens.planType = Utf8ToWide(*plan);
         }
+        if (auto dpop = ReadCursorSqliteItem(authPath, "cursorAuth/dpopKey", nullptr); dpop.has_value()) {
+            tokens.dpopKeyStored = *dpop;
+        }
         return finalizeTokens(std::move(tokens));
     }
 
-    std::optional<std::string> jsonText = LoadFileUtf8(authPath, errorMessage);
-    if (!jsonText.has_value()) {
-        return std::nullopt;
+    std::optional<std::string> jsonText;
+    if (EndsWithIgnoreCase(authPath, L".dpapi")) {
+        jsonText = LoadFileUtf8(authPath, errorMessage);
+        if (!jsonText.has_value()) {
+            return std::nullopt;
+        }
+        jsonlite::Parser dpapiParser(*jsonText);
+        auto dpapiRoot = dpapiParser.Parse();
+        auto blobText = dpapiRoot && dpapiRoot->Find("dpapi") ? dpapiRoot->Find("dpapi")->AsString() : std::nullopt;
+        auto blob = blobText ? Base64Decode(*blobText) : std::nullopt;
+        auto plain = blob ? UnprotectCursorDpapi(blob->data(), blob->size()) : std::nullopt;
+        if (!plain.has_value() || plain->empty()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = L"cannot decrypt Cursor auth.dpapi";
+            }
+            return std::nullopt;
+        }
+        jsonText = std::string(plain->begin(), plain->end());
+    } else {
+        jsonText = LoadFileUtf8(authPath, errorMessage);
+        if (!jsonText.has_value()) {
+            return std::nullopt;
+        }
     }
 
     jsonlite::Parser parser(*jsonText);
@@ -345,6 +536,13 @@ std::optional<CursorUsageFetcher::AuthTokens> CursorUsageFetcher::ReadAuthTokens
             *errorMessage = L"auth file parse failed: " + Utf8ToWide(parser.Error());
         }
         return std::nullopt;
+    }
+
+    if (const jsonlite::Value* storedIn = root->Find("storedIn"); storedIn != nullptr) {
+        if (auto marker = storedIn->AsString(); marker.has_value() && *marker == "os-secret-store") {
+            const std::wstring dpapiPath = ReplaceFileName(authPath, L"auth.dpapi");
+            return ReadAuthTokensFromPath(dpapiPath, errorMessage);
+        }
     }
 
     const jsonlite::Value* accessTokenNode = root->Find("accessToken");
@@ -367,6 +565,12 @@ std::optional<CursorUsageFetcher::AuthTokens> CursorUsageFetcher::ReadAuthTokens
     if (const jsonlite::Value* refreshNode = root->Find("refreshToken"); refreshNode != nullptr) {
         if (auto refresh = refreshNode->AsString(); refresh.has_value()) {
             tokens.refreshToken = std::string(*refresh);
+        }
+    } else if (const jsonlite::Value* nestedTokens = root->Find("tokens"); nestedTokens != nullptr) {
+        if (const jsonlite::Value* refreshNode = nestedTokens->Find("refresh_token"); refreshNode != nullptr) {
+            if (auto refresh = refreshNode->AsString(); refresh.has_value()) {
+                tokens.refreshToken = std::string(*refresh);
+            }
         }
     }
     if (const jsonlite::Value* emailNode = root->Find("email"); emailNode != nullptr) {
@@ -428,15 +632,47 @@ std::optional<std::string> CursorUsageFetcher::HttpPostUsageJson(const std::stri
         config,
         &statusCode,
         errorMessage);
+    if (statusCode != 200) {
+        return std::nullopt;
+    }
     return body;
 }
 
-std::optional<std::string> CursorUsageFetcher::TryRefreshAccessToken(const std::string& refreshToken,
+std::optional<std::string> CursorUsageFetcher::TryRefreshAccessToken(AuthTokens& tokens,
                                                                       const CursorUsageConfig& config,
                                                                       std::wstring* errorMessage) const {
-    const std::string body =
-        std::string("{\"grant_type\":\"refresh_token\",\"client_id\":\"KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB\",\"refresh_token\":\"") +
-        refreshToken + "\"}";
+    const bool sessionRefresh = StartsWith(tokens.refreshToken, "session_rt_");
+    std::optional<CursorDpopKey> dpopKey;
+    if (!tokens.dpopKeyStored.empty()) {
+        dpopKey = ParseCursorDpopKey(tokens.dpopKeyStored, tokens.sourcePath, errorMessage);
+        if (!dpopKey.has_value() && sessionRefresh) {
+            return std::nullopt;
+        }
+    }
+    if (sessionRefresh && !dpopKey.has_value()) {
+        if (errorMessage != nullptr) {
+            *errorMessage = L"Cursor session refresh requires a DPoP key";
+        }
+        return std::nullopt;
+    }
+
+    std::vector<std::wstring> headers{ L"Content-Type: application/json" };
+    std::string body = std::string("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"") +
+        JsonEscape(tokens.refreshToken) + "\"}";
+    if (dpopKey.has_value()) {
+        std::wstring proofError;
+        auto proof = SignCursorDpopProof(*dpopKey, "POST", "https://api2.cursor.sh/oauth/token", &proofError);
+        if (!proof.has_value()) {
+            if (errorMessage != nullptr) {
+                *errorMessage = proofError.empty() ? L"cannot sign Cursor DPoP proof" : proofError;
+            }
+            return std::nullopt;
+        }
+        headers.push_back(L"DPoP: " + Utf8ToWide(*proof));
+    } else {
+        body = std::string("{\"grant_type\":\"refresh_token\",\"client_id\":\"KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB\",\"refresh_token\":\"") +
+            JsonEscape(tokens.refreshToken) + "\"}";
+    }
 
     DWORD statusCode = 0;
     auto response = HttpExchange(
@@ -444,7 +680,7 @@ std::optional<std::string> CursorUsageFetcher::TryRefreshAccessToken(const std::
         L"api2.cursor.sh",
         L"/oauth/token",
         L"POST",
-        { L"Content-Type: application/json" },
+        headers,
         body,
         config,
         &statusCode,
@@ -475,9 +711,18 @@ std::optional<std::string> CursorUsageFetcher::TryRefreshAccessToken(const std::
     auto token = access != nullptr ? access->AsString() : std::nullopt;
     if (!token.has_value() || token->empty()) {
         if (errorMessage != nullptr) {
-            *errorMessage = L"token refresh response missing access_token";
+            *errorMessage = statusCode == 200 ? L"token refresh response missing access_token"
+                                              : L"token refresh failed";
         }
         return std::nullopt;
+    }
+    if (const jsonlite::Value* refreshNode = root->Find("refresh_token"); refreshNode != nullptr) {
+        if (auto refresh = refreshNode->AsString(); refresh.has_value() && !refresh->empty()) {
+            tokens.refreshToken = std::string(*refresh);
+        }
+    }
+    if (errorMessage != nullptr) {
+        errorMessage->clear();
     }
     return std::string(*token);
 }

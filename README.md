@@ -18,16 +18,19 @@
 2. `%APPDATA%\Cursor\auth.json`（Cursor CLI / agent login）
 3. `%USERPROFILE%\.cursor\auth.json`
 
-`state.vscdb` 读取 SQLite `ItemTable` 键：
+`state.vscdb` 读取 SQLite `ItemTable` 键。读取时会连同 `state.vscdb-wal` 一起快照，避免只看到主库里的旧令牌：
 
 - `cursorAuth/accessToken`
 - `cursorAuth/refreshToken`（过期时尝试刷新，不写回数据库）
+- `cursorAuth/dpopKey`（`session_rt_` 刷新令牌需要 DPoP 签名）
 - `cursorAuth/cachedEmail`
 - `cursorAuth/stripeMembershipType`
 
-较新的 Cursor 可能把 `accessToken` / `refreshToken` 存成 `cursor-safe-storage:v1:` 密文。插件会尝试用本机 `Local State` 的 `os_crypt` 密钥解密；解密失败则跳过该文件并继续尝试后面的 `auth.json`，**不会**把密文当成 Bearer 发送。邮箱等非加密字段仍可从 `state.vscdb` 读取并与回退令牌合并显示。
+较新的 Cursor 可能把 `accessToken` / `refreshToken` 存成 `cursor-safe-storage:v1:` 密文。插件会尝试用本机 `Local State` 的 `os_crypt` 密钥解密；解密失败则跳过该文件并继续尝试后面的登录文件，**不会**把密文当成 Bearer 发送。邮箱等非加密字段仍可从 `state.vscdb` 读取并与回退令牌合并显示。
 
-`auth.json` 读取 `accessToken` / `refreshToken`（也兼容嵌套的 `tokens.access_token`）。也可在选项中手动指定上述任一文件的完整路径。
+Cursor 3.34 起，桌面端刷新令牌可能是 `session_rt_`，刷新 `/oauth/token` 时需要用 `cursorAuth/dpopKey` 签署 DPoP 证明。Windows 上该密钥可能保存在 TPM（`windows-tpm`）。
+
+`auth.json` 读取 `accessToken` / `refreshToken`（也兼容嵌套的 `tokens.access_token`）。若 `auth.json` 仅为 `{"storedIn":"os-secret-store"}`，则读取同目录的 `auth.dpapi` 并用当前用户 DPAPI 解密。也可在选项中手动指定上述任一文件的完整路径。
 
 随后调用：
 
@@ -52,7 +55,7 @@
 
 将生成的 `CursorUsage.dll` 复制到 TrafficMonitor 的 `plugins` 目录，然后重启 TrafficMonitor，并在插件管理或显示项目设置中启用这两个显示项目。
 
-插件与 TrafficMonitor 的架构需要匹配。令牌过期或缺少 `cursorAuth/accessToken` 时，需要先在 Cursor 中重新登录。构建、测试和排错方法见 [开发说明](./Development.md)。
+插件与 TrafficMonitor 的架构需要匹配。刷新失败或缺少可用登录时，需要先在 Cursor 中重新登录。构建、测试和排错方法见 [开发说明](./Development.md)。
 
 ## LICENSE
 
